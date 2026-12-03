@@ -7,9 +7,25 @@
 #include <thread>
 #include <cstdlib>
 #include <memory>
+#include <csignal> 
 
 using namespace std;
 using namespace RdKafka;
+
+volatile sig_atomic_t shutdown_flag = 0;
+
+void sigterm_handler(int signo) {
+    shutdown_flag = 1;
+}
+
+void setup_signal_handler() {
+    struct sigaction sa;
+    sa.sa_handler = sigterm_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0; 
+    sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGINT, &sa, nullptr);  
+}
 
 string sha256(const string& text) {
     unsigned char digest[EVP_MAX_MD_SIZE]; unsigned int length = 0;
@@ -49,6 +65,8 @@ bool produce(Producer& producer, Topic& topic,
 }
 
 int main() {
+    setup_signal_handler();
+
     DeliveryCallback delivery;
     string bootstrap = kafka_bootstrap();
 
@@ -91,8 +109,10 @@ int main() {
         return 1;
     }
 
-    while (true) {
-        unique_ptr<Message> message(consumer->consume(1000));
+    cout << "[Worker] Запущен. Ожидание задач (PID: " << getpid() << ")..." << endl;
+
+    while (!shutdown_flag) {
+        unique_ptr<Message> message(consumer->consume(1000)); 
         if (message->err() == ERR__PARTITION_EOF ||
             message->err() == ERR__TIMED_OUT) continue;
         if (message->err()) {
@@ -103,15 +123,24 @@ int main() {
         if (!message->key()) continue;
         string id = *message->key();
         string text(static_cast<const char*>(message->payload()), message->len());
-
+        cout << "[Worker] Обработка задачи: " << id << endl;
         string processing = "{\"task_id\":\"" + id + "\",\"status\":\"processing\"}";
         produce(*producer, *state_topic, id, processing);
+        
+        this_thread::sleep_for(chrono::seconds(1)); 
+        
+        if (shutdown_flag) break; 
 
-        this_thread::sleep_for(chrono::seconds(1));
         string result = sha256(text);
         string completed = "{\"task_id\":\"" + id + "\",\"status\":\"completed\",\"result\":\"" + result + "\"}";
         produce(*producer, *state_topic, id, completed);
-        producer->flush(5000);
         consumer->commitAsync(message.get());
+        cout << "[Worker] Задача " << id << " завершена." << endl;
     }
+    cout << "\n[Worker] Получен сигнал. Корректное завершение работы..." << endl;
+    producer->flush(5000); 
+    consumer->close();
+
+    cout << "[Worker] Ресурсы освобождены. Выход." << endl;
+    return 0;
 }
